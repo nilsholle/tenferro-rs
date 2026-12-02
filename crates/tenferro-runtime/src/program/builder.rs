@@ -534,6 +534,16 @@ impl SemanticProgramBuilder {
             Ok(())
         };
 
+        // Common subexpressions: a core operation is a pure function of its
+        // inputs, so a second operation with the same op and the same (rebuilt)
+        // inputs reuses the outputs of the first instead of being replayed.
+        // Reverse-mode AD imports the primal operations it needs next to the
+        // ones the forward trace already has; without this an energy and its
+        // gradient compiled together evaluate the forward pass twice.
+        let mut common: std::collections::HashMap<
+            Vec<ProgramValue>,
+            Vec<(CoreSemanticOp, Vec<ProgramValue>)>,
+        > = std::collections::HashMap::new();
         for (index, operation) in self.operations.iter().enumerate() {
             if !live_operation[index] {
                 continue;
@@ -559,6 +569,22 @@ impl SemanticProgramBuilder {
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            let shareable = operation.effects.is_empty()
+                && operation.subprograms.is_empty()
+                && live_outputs.iter().all(|live| *live);
+            if let SemanticOp::Core(core) = &operation.op
+                && shareable
+                && let Some(outputs) = common
+                    .get(&inputs)
+                    .and_then(|seen| seen.iter().find(|(op, _)| op == core))
+                    .map(|(_, outputs)| outputs.clone())
+                && outputs.len() == operation.outputs.len()
+            {
+                for (source, rebuilt) in operation.outputs.iter().zip(outputs) {
+                    mapped[source.slot as usize] = Some(rebuilt);
+                }
+                continue;
+            }
             let operations_before = rebuild.operations.len();
             let rebuilt_outputs = match &operation.op {
                 SemanticOp::Core(core) => rebuild.add_op(core.clone(), &inputs),
@@ -604,6 +630,14 @@ impl SemanticProgramBuilder {
             }
             for (source, rebuilt) in kept.iter().zip(rebuilt_outputs.iter()) {
                 mapped[source.slot as usize] = Some(*rebuilt);
+            }
+            if let SemanticOp::Core(core) = &operation.op
+                && shareable
+            {
+                common
+                    .entry(inputs)
+                    .or_default()
+                    .push((core.clone(), rebuilt_outputs.to_vec()));
             }
         }
 
