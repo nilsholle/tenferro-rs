@@ -57,7 +57,8 @@ fn buffer_type(code: u32) -> PJRT_Buffer_Type {
 
 struct Inner {
     client: *mut PJRT_Client,
-    device: *mut PJRT_Device,
+    /// The addressable devices of the client.
+    devices: Vec<*mut PJRT_Device>,
     // Declared last: the client must be destroyed before the library unloads.
     plugin: PjrtPlugin,
 }
@@ -146,10 +147,15 @@ impl Drop for Inner {
     }
 }
 
-/// A PJRT client bound to its first addressable device.
+/// A PJRT client and one of its addressable devices (the first unless
+/// chosen with [`PjrtSession::on_device`]). Sessions of one client on
+/// different devices share the client, so several GPUs work side by side in
+/// one process.
 #[derive(Clone)]
 pub struct PjrtSession {
     inner: Arc<Inner>,
+    /// Index into the client's addressable devices.
+    device: usize,
 }
 
 impl std::fmt::Debug for PjrtSession {
@@ -191,7 +197,7 @@ impl PjrtSession {
         }
         let mut inner = Inner {
             client: ptr::null_mut(),
-            device: ptr::null_mut(),
+            devices: Vec::new(),
             plugin,
         };
         let init = inner.api().pjrt_plugin_initialize;
@@ -245,9 +251,13 @@ impl PjrtSession {
                 message: "client has no addressable devices".to_string(),
             });
         }
-        inner.device = unsafe { *devices.addressable_devices };
+        inner.devices = unsafe {
+            slice::from_raw_parts(devices.addressable_devices, devices.num_addressable_devices)
+        }
+        .to_vec();
         Ok(Self {
             inner: Arc::new(inner),
+            device: 0,
         })
     }
 
@@ -268,6 +278,41 @@ impl PjrtSession {
     /// Propagates plugin-load and [`PjrtSession::new_on`] errors.
     pub fn open_on(path: impl Into<std::path::PathBuf>, device: usize) -> Result<Self> {
         Self::new_on(PjrtPlugin::load_path(path)?, Some(&[device as i64]))
+    }
+
+    /// Number of addressable devices of the client (GPUs of the CUDA plugin).
+    pub fn device_count(&self) -> usize {
+        self.inner.devices.len()
+    }
+
+    /// Index of this session's device among the client's addressable ones.
+    pub fn device_index(&self) -> usize {
+        self.device
+    }
+
+    /// The same client on its addressable device `index`: buffers are
+    /// uploaded to it and programs compiled by the returned session run
+    /// there. With more than one device, programs are compiled portable
+    /// (`compile_portable_executable`), as an executable is otherwise bound to
+    /// the first device.
+    ///
+    /// # Errors
+    ///
+    /// `Error::PjrtCall` if the client has no device `index`.
+    pub fn on_device(&self, index: usize) -> Result<Self> {
+        if index >= self.inner.devices.len() {
+            return Err(Error::PjrtCall {
+                call: "PJRT_Client_AddressableDevices",
+                message: format!(
+                    "device {index} requested, the client has {}",
+                    self.inner.devices.len()
+                ),
+            });
+        }
+        Ok(Self {
+            inner: Arc::clone(&self.inner),
+            device: index,
+        })
     }
 
     /// Register a foreign function (XLA FFI handler) under `name`, so that
@@ -335,7 +380,7 @@ impl PjrtSession {
         // SAFETY: an all-zero bit pattern is valid for this plain C struct.
         let mut args: PJRT_Device_MemoryStats_Args = unsafe { std::mem::zeroed() };
         args.struct_size = std::mem::size_of::<PJRT_Device_MemoryStats_Args>();
-        args.device = inner.device;
+        args.device = inner.devices[self.device];
         // SAFETY: `args` is a correctly sized argument block and the device
         // handle is owned by the live client.
         let error = unsafe { (inner.api().pjrt_device_memory_stats)(&mut args) };
@@ -368,8 +413,13 @@ impl PjrtSession {
             format_size: format.len(),
         };
         // xla.CompileOptionsProto { executable_build_options(3) {
-        //   num_replicas(4) = 1, num_partitions(5) = 1 } }
-        let compile_options: [u8; 6] = [0x1a, 0x04, 0x20, 0x01, 0x28, 0x01];
+        //   num_replicas(4) = 1, num_partitions(5) = 1 } }, and with several
+        // devices compile_portable_executable(4) = true, so that `execute`
+        // may pick the device
+        let mut compile_options: Vec<u8> = vec![0x1a, 0x04, 0x20, 0x01, 0x28, 0x01];
+        if inner.devices.len() > 1 {
+            compile_options.extend_from_slice(&[0x20, 0x01]);
+        }
         let mut args = PJRT_Client_Compile_Args {
             struct_size: mem::size_of::<PJRT_Client_Compile_Args>(),
             extension_start: ptr::null_mut(),
@@ -389,6 +439,7 @@ impl PjrtSession {
         }
         let mut program = PjrtProgram {
             inner: Arc::clone(inner),
+            device: self.device,
             ptr: args.executable,
             num_outputs: 0,
         };
@@ -448,7 +499,7 @@ impl PjrtSession {
             byte_strides: ptr::null(),
             num_byte_strides: 0,
             host_buffer_semantics: PJRT_HostBufferSemantics::ImmutableOnlyDuringCall,
-            device: inner.device,
+            device: inner.devices[self.device],
             memory: ptr::null_mut(),
             device_layout: ptr::null_mut(),
             done_with_host_buffer: ptr::null_mut(),
@@ -476,6 +527,8 @@ impl PjrtSession {
 /// A compiled, loaded executable.
 pub struct PjrtProgram {
     inner: Arc<Inner>,
+    /// The device of the session that compiled it, where it runs.
+    device: usize,
     ptr: *mut PJRT_LoadedExecutable,
     num_outputs: usize,
 }
@@ -532,7 +585,7 @@ impl PjrtProgram {
             num_args: input_ptrs.len(),
             output_lists: output_lists.as_ptr(),
             device_complete_events: complete_events.as_mut_ptr(),
-            execute_device: inner.device,
+            execute_device: inner.devices[self.device],
         };
         let error = unsafe { (inner.api().pjrt_loaded_executable_execute)(&mut args) };
         inner.check("PJRT_LoadedExecutable_Execute", error)?;
