@@ -168,6 +168,20 @@ impl PjrtSession {
     /// Returns `Error::PjrtCall` when the plugin rejects initialisation,
     /// client creation, or reports no addressable device.
     pub fn new(plugin: PjrtPlugin) -> Result<Self> {
+        Self::new_on(plugin, None)
+    }
+
+    /// [`Self::new`] with a client restricted to the device ordinals
+    /// `devices` (client option `visible_devices` of the GPU plugin); the
+    /// session runs on the first of them. Clients of the same plugin on
+    /// disjoint devices can coexist in one process, so several GPUs can work
+    /// side by side, one session each.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`]; a plugin without the option (the CPU plugin)
+    /// rejects it.
+    pub fn new_on(plugin: PjrtPlugin, devices: Option<&[i64]>) -> Result<Self> {
         let api_ptr = plugin.api();
         if api_ptr.is_null() {
             return Err(Error::PjrtCall {
@@ -192,7 +206,7 @@ impl PjrtSession {
             inner.check("PJRT_Plugin_Initialize", error)?;
         }
 
-        let options = super::ClientOptions::from_env()?;
+        let options = super::ClientOptions::with_devices(devices)?;
         let mut args = PJRT_Client_Create_Args {
             struct_size: mem::size_of::<PJRT_Client_Create_Args>(),
             extension_start: ptr::null_mut(),
@@ -244,6 +258,16 @@ impl PjrtSession {
     /// Propagates plugin-load and [`PjrtSession::new`] errors.
     pub fn open(path: impl Into<std::path::PathBuf>) -> Result<Self> {
         Self::new(PjrtPlugin::load_path(path)?)
+    }
+
+    /// Load a plugin from `path` and open a session on the device with
+    /// ordinal `device` only (see [`Self::new_on`]).
+    ///
+    /// # Errors
+    ///
+    /// Propagates plugin-load and [`PjrtSession::new_on`] errors.
+    pub fn open_on(path: impl Into<std::path::PathBuf>, device: usize) -> Result<Self> {
+        Self::new_on(PjrtPlugin::load_path(path)?, Some(&[device as i64]))
     }
 
     /// Register a foreign function (XLA FFI handler) under `name`, so that

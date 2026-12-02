@@ -27,15 +27,26 @@ pub(crate) fn plugin_path_from_env(var: &'static str) -> Result<PathBuf> {
 pub(crate) struct ClientOptions {
     names: Vec<&'static str>,
     strings: Vec<String>,
+    /// Integer lists of options of kind 2 (their buffers stay in place while
+    /// `values` points into them).
+    lists: Vec<Vec<i64>>,
     values: Vec<sys::PJRT_NamedValue>,
 }
 
 impl ClientOptions {
     pub(crate) fn from_env() -> Result<Self> {
+        Self::with_devices(None)
+    }
+
+    /// [`Self::from_env`] plus the option `visible_devices` (the device
+    /// ordinals the client may use, as `CUDA_VISIBLE_DEVICES` but per client)
+    /// when `devices` is given.
+    pub(crate) fn with_devices(devices: Option<&[i64]>) -> Result<Self> {
         let get = |var: &str| std::env::var(var).ok().filter(|v| !v.trim().is_empty());
         let mut options = Self {
             names: Vec::new(),
             strings: Vec::new(),
+            lists: Vec::new(),
             values: Vec::new(),
         };
         // (name, kind, raw value, string index)
@@ -55,11 +66,19 @@ impl ClientOptions {
             options.strings.push(v.trim().to_string());
             raw.push(("allocator", 0, 0, Some(options.strings.len() - 1)));
         }
+        if let Some(devices) = devices {
+            options.lists.push(devices.to_vec());
+            raw.push(("visible_devices", 2, 0, None));
+        }
         for (name, kind, value, string) in raw {
             options.names.push(name);
-            let (value, value_size) = match string {
-                Some(i) => (options.strings[i].as_ptr() as u64, options.strings[i].len()),
-                None => (value, 1),
+            let (value, value_size) = match (string, kind) {
+                (Some(i), _) => (options.strings[i].as_ptr() as u64, options.strings[i].len()),
+                (None, 2) => {
+                    let list = options.lists.last().expect("list pushed with its option");
+                    (list.as_ptr() as u64, list.len())
+                }
+                (None, _) => (value, 1),
             };
             options.values.push(sys::PJRT_NamedValue {
                 struct_size: std::mem::size_of::<sys::PJRT_NamedValue>(),
