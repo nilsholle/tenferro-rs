@@ -544,12 +544,33 @@ impl PjrtProgram {
     }
 
     /// Run the program on device buffers; results stay on the device.
+    /// Returns when the device has finished.
     ///
     /// # Errors
     ///
     /// Returns `Error::PjrtCall` for arity/shape mismatches reported by the
     /// plugin or a failed execution.
     pub fn execute(&self, inputs: &[&DeviceBuffer]) -> Result<Vec<DeviceBuffer>> {
+        self.execute_with(inputs, true)
+    }
+
+    /// [`Self::execute`] without waiting for the device: returns once the
+    /// program is queued. The results become ready later; a download
+    /// ([`DeviceBuffer::copy_into`], [`DeviceBuffer::to_vec`]) or a later
+    /// program waits for them, and an error of the execution surfaces
+    /// there. The device can then start the next program without a gap.
+    /// The inputs may be dropped at once: the plugin keeps their memory
+    /// until the program has used it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::PjrtCall` for arity/shape mismatches reported by the
+    /// plugin when the program is queued.
+    pub fn execute_async(&self, inputs: &[&DeviceBuffer]) -> Result<Vec<DeviceBuffer>> {
+        self.execute_with(inputs, false)
+    }
+
+    fn execute_with(&self, inputs: &[&DeviceBuffer], wait: bool) -> Result<Vec<DeviceBuffer>> {
         let inner = &self.inner;
         let input_ptrs: Vec<*mut PJRT_Buffer> = inputs.iter().map(|b| b.ptr).collect();
         let argument_lists = [input_ptrs.as_ptr()];
@@ -584,15 +605,21 @@ impl PjrtProgram {
             num_devices: 1,
             num_args: input_ptrs.len(),
             output_lists: output_lists.as_ptr(),
-            device_complete_events: complete_events.as_mut_ptr(),
+            device_complete_events: if wait {
+                complete_events.as_mut_ptr()
+            } else {
+                ptr::null_mut()
+            },
             execute_device: inner.devices[self.device],
         };
         let error = unsafe { (inner.api().pjrt_loaded_executable_execute)(&mut args) };
         inner.check("PJRT_LoadedExecutable_Execute", error)?;
-        inner.await_event(
-            "PJRT_LoadedExecutable_Execute.device_complete",
-            complete_events[0],
-        )?;
+        if wait {
+            inner.await_event(
+                "PJRT_LoadedExecutable_Execute.device_complete",
+                complete_events[0],
+            )?;
+        }
         output_ptrs
             .into_iter()
             .enumerate()
