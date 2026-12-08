@@ -645,9 +645,29 @@ impl DeviceBuffer {
     /// Returns `Error::InvalidProgram` when the buffer's byte size is not a
     /// multiple of `size_of::<T>()`, or `Error::PjrtCall` for a plugin failure.
     pub fn to_vec<T: HostScalar>(&self) -> Result<Vec<T>> {
+        let bytes = self.byte_len()?;
+        if !bytes.is_multiple_of(mem::size_of::<T>()) {
+            return Err(Error::InvalidProgram {
+                message: format!(
+                    "device buffer of {bytes} bytes is not a whole number of {}-byte elements",
+                    mem::size_of::<T>()
+                ),
+            });
+        }
+        let mut output = vec![T::default(); bytes / mem::size_of::<T>()];
+        self.copy_into(&mut output)?;
+        Ok(output)
+    }
+
+    /// Size of the buffer on the host in bytes (dense, row-major).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::PjrtCall` for a plugin failure.
+    pub fn byte_len(&self) -> Result<usize> {
         let inner = &self.inner;
         let api = inner.api();
-        // First call with a null destination only reports the required size.
+        // A call with a null destination only reports the required size.
         let mut query = PJRT_Buffer_ToHostBuffer_Args {
             struct_size: mem::size_of::<PJRT_Buffer_ToHostBuffer_Args>(),
             extension_start: ptr::null_mut(),
@@ -660,16 +680,30 @@ impl DeviceBuffer {
         let error = unsafe { (api.pjrt_buffer_to_host_buffer)(&mut query) };
         inner.check("PJRT_Buffer_ToHostBuffer(size)", error)?;
         inner.await_event("PJRT_Buffer_ToHostBuffer(size).event", query.event)?;
-        let bytes = query.dst_size;
-        if !bytes.is_multiple_of(mem::size_of::<T>()) {
+        Ok(query.dst_size)
+    }
+
+    /// Copy the buffer back (dense, row-major) into `output`, which must
+    /// have exactly its size. Unlike [`Self::to_vec`] the caller keeps the
+    /// destination: a buffer that is reused (its pages already mapped), or
+    /// page-locked by the caller, is filled much faster than a new vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::InvalidProgram` when `output` does not have the
+    /// buffer's size, or `Error::PjrtCall` for a plugin failure.
+    pub fn copy_into<T: HostScalar>(&self, output: &mut [T]) -> Result<()> {
+        let bytes = self.byte_len()?;
+        if bytes != mem::size_of_val(output) {
             return Err(Error::InvalidProgram {
                 message: format!(
-                    "device buffer of {bytes} bytes is not a whole number of {}-byte elements",
-                    mem::size_of::<T>()
+                    "device buffer of {bytes} bytes copied into {} bytes",
+                    mem::size_of_val(output)
                 ),
             });
         }
-        let mut output = vec![T::default(); bytes / mem::size_of::<T>()];
+        let inner = &self.inner;
+        let api = inner.api();
         let mut args = PJRT_Buffer_ToHostBuffer_Args {
             struct_size: mem::size_of::<PJRT_Buffer_ToHostBuffer_Args>(),
             extension_start: ptr::null_mut(),
@@ -682,7 +716,7 @@ impl DeviceBuffer {
         let error = unsafe { (api.pjrt_buffer_to_host_buffer)(&mut args) };
         inner.check("PJRT_Buffer_ToHostBuffer", error)?;
         inner.await_event("PJRT_Buffer_ToHostBuffer.event", args.event)?;
-        Ok(output)
+        Ok(())
     }
 }
 
