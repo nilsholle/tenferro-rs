@@ -13,6 +13,8 @@ mod pjrt_env;
 mod pjrt_execution;
 #[path = "integration/pjrt_feature_gate.rs"]
 mod pjrt_feature_gate;
+#[path = "integration/pjrt_serialize.rs"]
+mod pjrt_serialize;
 #[path = "integration/public_api.rs"]
 mod public_api;
 #[path = "integration/source_contract.rs"]

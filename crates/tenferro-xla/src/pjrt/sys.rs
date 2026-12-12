@@ -38,10 +38,10 @@ pub(crate) struct PJRT_Api {
     pub(crate) pjrt_device_description_id: *const c_void,
     pub(crate) pjrt_device_description_process_index: *const c_void,
     pub(crate) pjrt_device_description_attributes: *const c_void,
-    pub(crate) pjrt_device_description_kind: *const c_void,
+    pub(crate) pjrt_device_description_kind: PjrtDeviceDescriptionKind,
     pub(crate) pjrt_device_description_debug_string: *const c_void,
     pub(crate) pjrt_device_description_to_string: *const c_void,
-    pub(crate) pjrt_device_get_description: *const c_void,
+    pub(crate) pjrt_device_get_description: PjrtDeviceGetDescription,
     pub(crate) pjrt_device_is_addressable: *const c_void,
     pub(crate) pjrt_device_local_hardware_id: *const c_void,
     pub(crate) pjrt_device_addressable_memories: *const c_void,
@@ -61,14 +61,14 @@ pub(crate) struct PJRT_Api {
     pub(crate) pjrt_executable_get_cost_analysis: *const c_void,
     pub(crate) pjrt_executable_output_memory_kinds: *const c_void,
     pub(crate) pjrt_executable_optimized_program: *const c_void,
-    pub(crate) pjrt_executable_serialize: *const c_void,
+    pub(crate) pjrt_executable_serialize: PjrtExecutableSerialize,
     pub(crate) pjrt_loaded_executable_destroy: PjrtLoadedExecutableDestroy,
     pub(crate) pjrt_loaded_executable_get_executable: PjrtLoadedExecutableGetExecutable,
     pub(crate) pjrt_loaded_executable_addressable_devices: *const c_void,
     pub(crate) pjrt_loaded_executable_delete: *const c_void,
     pub(crate) pjrt_loaded_executable_is_deleted: *const c_void,
     pub(crate) pjrt_loaded_executable_execute: PjrtLoadedExecutableExecute,
-    pub(crate) pjrt_executable_deserialize_and_load: *const c_void,
+    pub(crate) pjrt_executable_deserialize_and_load: PjrtExecutableDeserializeAndLoad,
     pub(crate) pjrt_loaded_executable_fingerprint: *const c_void,
     pub(crate) pjrt_buffer_destroy: PjrtBufferDestroy,
     pub(crate) pjrt_buffer_element_type: *const c_void,
@@ -564,3 +564,81 @@ pub(crate) struct PJRT_NamedValue {
     pub(crate) value: u64,
     pub(crate) value_size: usize,
 }
+
+/// Opaque `PJRT_SerializedExecutable`.
+#[repr(C)]
+#[allow(non_camel_case_types)]
+pub(crate) struct PJRT_SerializedExecutable {
+    _private: [u8; 0],
+}
+
+/// Opaque `PJRT_DeviceDescription`.
+#[repr(C)]
+#[allow(non_camel_case_types)]
+pub(crate) struct PJRT_DeviceDescription {
+    _private: [u8; 0],
+}
+
+/// `PJRT_Executable_Serialize_Args` of `pjrt_c_api.h`. `serialized_bytes`
+/// lives as long as `serialized_executable`, which the caller frees with
+/// `serialized_executable_deleter`.
+#[repr(C)]
+#[allow(non_camel_case_types)]
+pub(crate) struct PJRT_Executable_Serialize_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) executable: *const PJRT_Executable,
+    pub(crate) serialized_bytes: *const c_char,
+    pub(crate) serialized_bytes_size: usize,
+    pub(crate) serialized_executable: *mut PJRT_SerializedExecutable,
+    pub(crate) serialized_executable_deleter:
+        Option<unsafe extern "C" fn(*mut PJRT_SerializedExecutable)>,
+}
+
+/// `PJRT_Executable_DeserializeAndLoad_Args` of `pjrt_c_api.h`; null
+/// overrides keep the compile options stored in the executable.
+#[repr(C)]
+#[allow(non_camel_case_types)]
+pub(crate) struct PJRT_Executable_DeserializeAndLoad_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) client: *mut PJRT_Client,
+    pub(crate) serialized_executable: *const c_char,
+    pub(crate) serialized_executable_size: usize,
+    pub(crate) loaded_executable: *mut PJRT_LoadedExecutable,
+    pub(crate) overridden_serialized_compile_options: *const c_char,
+    pub(crate) overridden_serialized_compile_options_size: usize,
+    /// `PJRT_LoadOptions*`
+    pub(crate) load_options: *mut c_void,
+}
+
+/// `PJRT_Device_GetDescription_Args` of `pjrt_c_api.h`.
+#[repr(C)]
+#[allow(non_camel_case_types)]
+pub(crate) struct PJRT_Device_GetDescription_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) device: *mut PJRT_Device,
+    pub(crate) device_description: *mut PJRT_DeviceDescription,
+}
+
+/// `PJRT_DeviceDescription_Kind_Args` of `pjrt_c_api.h`: the device model,
+/// e.g. "NVIDIA GeForce RTX 4090".
+#[repr(C)]
+#[allow(non_camel_case_types)]
+pub(crate) struct PJRT_DeviceDescription_Kind_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) device_description: *mut PJRT_DeviceDescription,
+    pub(crate) device_kind: *const c_char,
+    pub(crate) device_kind_size: usize,
+}
+
+pub(crate) type PjrtExecutableSerialize =
+    unsafe extern "C" fn(*mut PJRT_Executable_Serialize_Args) -> *mut PJRT_Error;
+pub(crate) type PjrtExecutableDeserializeAndLoad =
+    unsafe extern "C" fn(*mut PJRT_Executable_DeserializeAndLoad_Args) -> *mut PJRT_Error;
+pub(crate) type PjrtDeviceGetDescription =
+    unsafe extern "C" fn(*mut PJRT_Device_GetDescription_Args) -> *mut PJRT_Error;
+pub(crate) type PjrtDeviceDescriptionKind =
+    unsafe extern "C" fn(*mut PJRT_DeviceDescription_Kind_Args) -> *mut PJRT_Error;
