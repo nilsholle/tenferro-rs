@@ -437,10 +437,99 @@ impl PjrtSession {
                 message: "returned null executable".to_string(),
             });
         }
+        self.loaded(args.executable)
+    }
+
+    /// Load a program written by [`PjrtProgram::serialize`] without
+    /// compiling it. The bytes must come from the same plugin build and the
+    /// same device model; the plugin rejects or misbehaves on others, so
+    /// key a cache by both (see [`Self::device_kind`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::PjrtCall` when the plugin rejects the bytes.
+    pub fn deserialize(&self, bytes: &[u8]) -> Result<PjrtProgram> {
+        let inner = &self.inner;
+        let mut args = PJRT_Executable_DeserializeAndLoad_Args {
+            struct_size: mem::size_of::<PJRT_Executable_DeserializeAndLoad_Args>(),
+            extension_start: ptr::null_mut(),
+            client: inner.client,
+            serialized_executable: bytes.as_ptr().cast::<c_char>(),
+            serialized_executable_size: bytes.len(),
+            loaded_executable: ptr::null_mut(),
+            overridden_serialized_compile_options: ptr::null(),
+            overridden_serialized_compile_options_size: 0,
+            load_options: ptr::null_mut(),
+        };
+        // SAFETY: `args` is a correctly sized argument block; `bytes`
+        // outlives the call.
+        let error = unsafe { (inner.api().pjrt_executable_deserialize_and_load)(&mut args) };
+        inner.check("PJRT_Executable_DeserializeAndLoad", error)?;
+        if args.loaded_executable.is_null() {
+            return Err(Error::PjrtCall {
+                call: "PJRT_Executable_DeserializeAndLoad",
+                message: "returned null executable".to_string(),
+            });
+        }
+        self.loaded(args.loaded_executable)
+    }
+
+    /// The plugin library the session was opened from.
+    pub fn plugin_path(&self) -> &std::path::Path {
+        self.inner.plugin.path()
+    }
+
+    /// Number of devices of the client; with more than one, programs are
+    /// compiled portable (any device may run them).
+    pub fn num_devices(&self) -> usize {
+        self.inner.devices.len()
+    }
+
+    /// The model of the session's device as the plugin names it (e.g.
+    /// "NVIDIA GeForce RTX 4090"), or `None` if the plugin does not say.
+    pub fn device_kind(&self) -> Option<String> {
+        let inner = &self.inner;
+        let mut desc = PJRT_Device_GetDescription_Args {
+            struct_size: mem::size_of::<PJRT_Device_GetDescription_Args>(),
+            extension_start: ptr::null_mut(),
+            device: inner.devices[self.device],
+            device_description: ptr::null_mut(),
+        };
+        // SAFETY: correctly sized argument block, device owned by the client.
+        let error = unsafe { (inner.api().pjrt_device_get_description)(&mut desc) };
+        if inner.check("PJRT_Device_GetDescription", error).is_err()
+            || desc.device_description.is_null()
+        {
+            return None;
+        }
+        let mut kind = PJRT_DeviceDescription_Kind_Args {
+            struct_size: mem::size_of::<PJRT_DeviceDescription_Kind_Args>(),
+            extension_start: ptr::null_mut(),
+            device_description: desc.device_description,
+            device_kind: ptr::null(),
+            device_kind_size: 0,
+        };
+        // SAFETY: as above; the description belongs to the device.
+        let error = unsafe { (inner.api().pjrt_device_description_kind)(&mut kind) };
+        if inner.check("PJRT_DeviceDescription_Kind", error).is_err() || kind.device_kind.is_null()
+        {
+            return None;
+        }
+        // SAFETY: the plugin returns `device_kind_size` valid bytes owned by
+        // the description.
+        let bytes =
+            unsafe { slice::from_raw_parts(kind.device_kind.cast::<u8>(), kind.device_kind_size) };
+        Some(String::from_utf8_lossy(bytes).into_owned())
+    }
+
+    /// Wrap a loaded executable of this session's client and read its
+    /// output count.
+    fn loaded(&self, ptr: *mut PJRT_LoadedExecutable) -> Result<PjrtProgram> {
+        let inner = &self.inner;
         let mut program = PjrtProgram {
             inner: Arc::clone(inner),
             device: self.device,
-            ptr: args.executable,
+            ptr,
             num_outputs: 0,
         };
 
@@ -541,6 +630,71 @@ impl PjrtProgram {
     /// Number of results `execute` returns.
     pub fn num_outputs(&self) -> usize {
         self.num_outputs
+    }
+
+    /// The compiled executable as bytes for [`PjrtSession::deserialize`],
+    /// which loads it without compiling again.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::PjrtCall` when the plugin cannot serialize it.
+    pub fn serialize(&self) -> Result<Vec<u8>> {
+        let inner = &self.inner;
+        let mut get = PJRT_LoadedExecutable_GetExecutable_Args {
+            struct_size: mem::size_of::<PJRT_LoadedExecutable_GetExecutable_Args>(),
+            extension_start: ptr::null_mut(),
+            loaded_executable: self.ptr,
+            executable: ptr::null_mut(),
+        };
+        // SAFETY: correctly sized argument block, live loaded executable.
+        let error = unsafe { (inner.api().pjrt_loaded_executable_get_executable)(&mut get) };
+        inner.check("PJRT_LoadedExecutable_GetExecutable", error)?;
+        let mut args = PJRT_Executable_Serialize_Args {
+            struct_size: mem::size_of::<PJRT_Executable_Serialize_Args>(),
+            extension_start: ptr::null_mut(),
+            executable: get.executable,
+            serialized_bytes: ptr::null(),
+            serialized_bytes_size: 0,
+            serialized_executable: ptr::null_mut(),
+            serialized_executable_deleter: None,
+        };
+        // SAFETY: as above; the executable handle is live until destroyed below.
+        let error = unsafe { (inner.api().pjrt_executable_serialize)(&mut args) };
+        let bytes = if args.serialized_bytes.is_null() {
+            Vec::new()
+        } else {
+            // SAFETY: the plugin returns `serialized_bytes_size` valid bytes,
+            // alive until the deleter runs.
+            unsafe {
+                slice::from_raw_parts(
+                    args.serialized_bytes.cast::<u8>(),
+                    args.serialized_bytes_size,
+                )
+            }
+            .to_vec()
+        };
+        if let (Some(deleter), false) = (
+            args.serialized_executable_deleter,
+            args.serialized_executable.is_null(),
+        ) {
+            // SAFETY: called once on the backing object, as the API requires.
+            unsafe { deleter(args.serialized_executable) };
+        }
+        let mut destroy = PJRT_Executable_Destroy_Args {
+            struct_size: mem::size_of::<PJRT_Executable_Destroy_Args>(),
+            extension_start: ptr::null_mut(),
+            executable: get.executable,
+        };
+        // SAFETY: the executable from GetExecutable is owned by the caller.
+        let _ = unsafe { (inner.api().pjrt_executable_destroy)(&mut destroy) };
+        inner.check("PJRT_Executable_Serialize", error)?;
+        if bytes.is_empty() {
+            return Err(Error::PjrtCall {
+                call: "PJRT_Executable_Serialize",
+                message: "returned no bytes".to_string(),
+            });
+        }
+        Ok(bytes)
     }
 
     /// Run the program on device buffers; results stay on the device.
