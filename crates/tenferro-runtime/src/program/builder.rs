@@ -1485,15 +1485,27 @@ impl PadSum {
             parts.push(value);
             cursor = start + len;
         }
-        let mut value = rebuild
-            .add_op(
-                CoreSemanticOp::Concatenate {
-                    axis: self.axis,
-                    input_count: parts.len(),
-                },
-                &parts,
-            )
-            .map_err(snapshot_rebuild)?[0];
+        // an operation takes at most u8::MAX inputs: concatenate in blocks
+        while parts.len() > 1 {
+            parts = parts
+                .chunks(usize::from(u8::MAX))
+                .map(|block| {
+                    if let [single] = block {
+                        return Ok(*single);
+                    }
+                    Ok(rebuild
+                        .add_op(
+                            CoreSemanticOp::Concatenate {
+                                axis: self.axis,
+                                input_count: block.len(),
+                            },
+                            block,
+                        )
+                        .map_err(snapshot_rebuild)?[0])
+                })
+                .collect::<Result<Vec<_>, ProgramFinishError>>()?;
+        }
+        let mut value = parts[0];
         let extent = self.shape[self.axis];
         if cursor < extent {
             value = rebuild
