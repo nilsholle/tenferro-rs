@@ -6,7 +6,7 @@ use tenferro_ops::ext_op::{
     ExtensionOp,
 };
 use tenferro_ops::shape_extent::ShapeExtent;
-use tenferro_tensor::Tensor;
+use tenferro_tensor::{PadConfig, Tensor};
 
 use crate::checkpoint::RetainedValue;
 
@@ -543,9 +543,34 @@ impl SemanticProgramBuilder {
             Vec<ProgramValue>,
             Vec<(CoreSemanticOp, Vec<ProgramValue>)>,
         > = std::collections::HashMap::new();
+        let pad_sums = PadSums::plan(
+            &self.operations,
+            &self.values,
+            &live_operation,
+            outputs,
+            aliases.iter().map(|alias| alias.target),
+        );
         for (index, operation) in self.operations.iter().enumerate() {
             if !live_operation[index] {
                 continue;
+            }
+            // a sum of zero-padded disjoint pieces: one concatenation at its
+            // root, nothing for the pads and partial sums it absorbs
+            if let [output] = &*operation.outputs {
+                if pad_sums.absorbed(*output) {
+                    continue;
+                }
+                if let Some(sum) = pad_sums.root(*output) {
+                    for &(_, _, source) in &sum.pieces {
+                        if alias_of(source).is_some() {
+                            materialize_alias(&mut rebuild, &mut mapped, source)?;
+                        }
+                    }
+                    let value = sum.emit(&mut rebuild, &mapped)?;
+                    discharge_static_guards(&mut rebuild);
+                    mapped[output.slot as usize] = Some(value);
+                    continue;
+                }
             }
             let live_outputs: Vec<bool> = operation
                 .outputs
@@ -1279,6 +1304,203 @@ fn static_dim_value(expr: &DimExpr) -> Option<usize> {
         DimExpr::Min(lhs, rhs) => static_dim_value(lhs)?.min(static_dim_value(rhs)?),
         DimExpr::Max(lhs, rhs) => static_dim_value(lhs)?.max(static_dim_value(rhs)?),
     })
+}
+
+/// Sums of zero-padded, disjoint pieces of one shape, padded along one axis.
+///
+/// Reverse-mode AD turns every slice of a tensor into a zero pad of its
+/// cotangent and adds the pads pairwise: the cotangent of `n` slices of one
+/// parameter vector (or of a per-edge weight matrix cut into paths) costs `n`
+/// full-size additions, which XLA keeps (a fusion of `n` selects per
+/// element). Such a sum is the concatenation of its pieces with zero gaps,
+/// which the replay emits once, at the sum's root.
+#[derive(Default)]
+struct PadSums {
+    sums: std::collections::HashMap<u32, PadSum>,
+    /// pads and partial sums whose every use is a sum that takes them in
+    absorbed: std::collections::HashSet<u32>,
+}
+
+#[derive(Clone)]
+struct PadSum {
+    axis: usize,
+    shape: Vec<usize>,
+    /// `(start, length, unpadded value)` along `axis`, sorted, disjoint
+    pieces: Vec<(usize, usize, ProgramValue)>,
+}
+
+fn concrete_shape(metadata: &ProgramValueMetadata) -> Option<Vec<usize>> {
+    metadata
+        .shape()
+        .iter()
+        .map(|extent| match extent {
+            ShapeExtent::Exact(DimExpr::Const(n)) => Some(*n),
+            _ => None,
+        })
+        .collect()
+}
+
+impl PadSums {
+    fn plan(
+        operations: &[SemanticOperation],
+        values: &[ProgramValueMetadata],
+        live_operation: &[bool],
+        outputs: &[ProgramValue],
+        alias_targets: impl Iterator<Item = ProgramValue>,
+    ) -> Self {
+        let mut sums: std::collections::HashMap<u32, PadSum> = std::collections::HashMap::new();
+        let mut uses = vec![0usize; values.len()];
+        let mut absorbing = vec![0usize; values.len()];
+        for (index, operation) in operations.iter().enumerate() {
+            if !live_operation[index] {
+                continue;
+            }
+            for input in &operation.inputs {
+                uses[input.slot as usize] += 1;
+            }
+            let plain = operation.effects.is_empty() && operation.subprograms.is_empty();
+            let (SemanticOp::Core(core), [output], true) =
+                (&operation.op, &*operation.outputs, plain)
+            else {
+                continue;
+            };
+            match (core, &*operation.inputs) {
+                (CoreSemanticOp::Pad(config), [input]) => {
+                    let (Some(shape), Some(input_shape)) = (
+                        concrete_shape(&values[output.slot as usize]),
+                        concrete_shape(&values[input.slot as usize]),
+                    ) else {
+                        continue;
+                    };
+                    if config.interior_padding.iter().any(|&p| p != 0)
+                        || config
+                            .edge_padding_low
+                            .iter()
+                            .chain(&config.edge_padding_high)
+                            .any(|&p| p < 0)
+                    {
+                        continue;
+                    }
+                    let mut padded = (0..shape.len()).filter(|&axis| {
+                        config.edge_padding_low[axis] != 0 || config.edge_padding_high[axis] != 0
+                    });
+                    let (Some(axis), None) = (padded.next(), padded.next()) else {
+                        continue;
+                    };
+                    let start = config.edge_padding_low[axis] as usize;
+                    sums.insert(
+                        output.slot,
+                        PadSum {
+                            axis,
+                            shape,
+                            pieces: vec![(start, input_shape[axis], *input)],
+                        },
+                    );
+                }
+                (CoreSemanticOp::Add, [lhs, rhs]) if lhs != rhs => {
+                    let (Some(a), Some(b)) = (sums.get(&lhs.slot), sums.get(&rhs.slot)) else {
+                        continue;
+                    };
+                    if a.axis != b.axis
+                        || a.shape != b.shape
+                        || values[lhs.slot as usize].dtype() != values[rhs.slot as usize].dtype()
+                    {
+                        continue;
+                    }
+                    let mut pieces: Vec<_> = a.pieces.iter().chain(&b.pieces).copied().collect();
+                    pieces.sort_by_key(|&(start, _, _)| start);
+                    if pieces.windows(2).any(|w| w[0].0 + w[0].1 > w[1].0) {
+                        continue;
+                    }
+                    let sum = PadSum {
+                        axis: a.axis,
+                        shape: a.shape.clone(),
+                        pieces,
+                    };
+                    absorbing[lhs.slot as usize] += 1;
+                    absorbing[rhs.slot as usize] += 1;
+                    sums.insert(output.slot, sum);
+                }
+                _ => {}
+            }
+        }
+        for value in outputs.iter().copied().chain(alias_targets) {
+            uses[value.slot as usize] += 1;
+        }
+        let absorbed = sums
+            .keys()
+            .copied()
+            .filter(|&slot| {
+                let slot = slot as usize;
+                absorbing[slot] > 0 && absorbing[slot] == uses[slot]
+            })
+            .collect();
+        Self { sums, absorbed }
+    }
+
+    fn absorbed(&self, value: ProgramValue) -> bool {
+        self.absorbed.contains(&value.slot)
+    }
+
+    /// The sum `value` is the root of, if it has at least two pieces.
+    fn root(&self, value: ProgramValue) -> Option<&PadSum> {
+        self.sums
+            .get(&value.slot)
+            .filter(|sum| sum.pieces.len() > 1)
+    }
+}
+
+impl PadSum {
+    fn emit(
+        &self,
+        rebuild: &mut SemanticProgramBuilder,
+        mapped: &[Option<ProgramValue>],
+    ) -> Result<ProgramValue, ProgramFinishError> {
+        let rank = self.shape.len();
+        let pad = |low: usize, high: usize| {
+            let mut config = PadConfig {
+                edge_padding_low: vec![0; rank],
+                edge_padding_high: vec![0; rank],
+                interior_padding: vec![0; rank],
+            };
+            config.edge_padding_low[self.axis] = low as i64;
+            config.edge_padding_high[self.axis] = high as i64;
+            CoreSemanticOp::Pad(config)
+        };
+        let mut parts = Vec::with_capacity(self.pieces.len());
+        let mut cursor = 0;
+        for &(start, len, source) in &self.pieces {
+            let mut value =
+                mapped[source.slot as usize].ok_or(ProgramFinishError::SnapshotRebuild {
+                    source: ProgramBuildError::InvalidImport {
+                        source: ProgramStructuralError::InvalidSsaOrder,
+                    },
+                })?;
+            if start > cursor {
+                value = rebuild
+                    .add_op(pad(start - cursor, 0), &[value])
+                    .map_err(snapshot_rebuild)?[0];
+            }
+            parts.push(value);
+            cursor = start + len;
+        }
+        let mut value = rebuild
+            .add_op(
+                CoreSemanticOp::Concatenate {
+                    axis: self.axis,
+                    input_count: parts.len(),
+                },
+                &parts,
+            )
+            .map_err(snapshot_rebuild)?[0];
+        let extent = self.shape[self.axis];
+        if cursor < extent {
+            value = rebuild
+                .add_op(pad(0, extent - cursor), &[value])
+                .map_err(snapshot_rebuild)?[0];
+        }
+        Ok(value)
+    }
 }
 
 fn snapshot_rebuild(source: ProgramBuildError) -> ProgramFinishError {
