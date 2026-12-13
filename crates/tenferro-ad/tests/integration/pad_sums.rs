@@ -135,3 +135,15 @@ fn overlapping_slices_are_still_added() {
     let (got, _, _) = gradient(&shape, 0, &ranges, &x);
     assert_close(&got, &expected(&shape, 0, &ranges, &x));
 }
+
+#[test]
+fn more_pieces_than_one_operation_takes() {
+    // 300 pieces of one vector: concatenated in blocks of at most 255 inputs
+    let shape = [601];
+    let ranges: Vec<(usize, usize)> = (0..300).map(|k| (2 * k, 2 * k + 1)).collect();
+    let x: Vec<f64> = (0..601).map(|i| (i as f64 * 0.01).cos()).collect();
+    let (got, adds, concats) = gradient(&shape, 0, &ranges, &x);
+    assert_close(&got, &expected(&shape, 0, &ranges, &x));
+    assert_eq!(adds, 0);
+    assert_eq!(concats, 3);
+}
