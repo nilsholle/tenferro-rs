@@ -54,3 +54,28 @@ fn pjrt_program_survives_serialize_and_load_when_configured() {
     // garbage is rejected, not loaded
     assert!(session.deserialize(&bytes[..bytes.len() / 2]).is_err());
 }
+
+/// The device's allocator statistics and the compiled memory of a program
+/// are reported (when the plugin offers them) and are plausible.
+#[test]
+fn pjrt_reports_device_and_compiled_memory_when_configured() {
+    let _guard = super::pjrt_env_lock();
+    let Some(path) = std::env::var_os(TENFERRO_PJRT_PLUGIN_ENV).filter(|p| !p.is_empty()) else {
+        eprintln!("skipping PJRT memory check; set {TENFERRO_PJRT_PLUGIN_ENV}");
+        return;
+    };
+    let session = PjrtSession::open(path).unwrap();
+    if let Some(device) = session.device_memory() {
+        if let Some(limit) = device.bytes_limit {
+            assert!(device.bytes_in_use <= limit);
+        }
+    }
+    let compiled = session.compile(MLIR).unwrap();
+    if let Some(memory) = compiled.compiled_memory().unwrap() {
+        eprintln!("{memory:?}");
+        // two f32[4] arguments
+        assert_eq!(memory.argument_bytes, 32);
+        assert!(memory.output_bytes >= 16);
+        assert!(memory.total_bytes() >= 48);
+    }
+}

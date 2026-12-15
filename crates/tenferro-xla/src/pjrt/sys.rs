@@ -85,6 +85,43 @@ pub(crate) struct PJRT_Api {
     pub(crate) pjrt_buffer_to_host_buffer: PjrtBufferToHostBuffer,
 }
 
+/// Entries of the plugin's `PJRT_Api` table after the ones declared in
+/// [`PJRT_Api`] (`PJRT_Buffer_IsOnCpu` ... `PJRT_Client_TopologyDescription`)
+/// up to `PJRT_Executable_GetCompiledMemoryStats`. Every entry of the table
+/// is one function pointer.
+const ENTRIES_BEFORE_COMPILED_MEMORY_STATS: usize = 25;
+
+/// `PJRT_Executable_GetCompiledMemoryStats` of the plugin's table `api`, if
+/// the table is long enough to hold it (older plugins end earlier) and the
+/// entry is set.
+///
+/// The entry lies beyond the part of the table [`PJRT_Api`] declares, so it
+/// is read through the raw pointer, never through a `&PJRT_Api` that would
+/// claim more memory than an older plugin provides.
+///
+/// # Safety
+///
+/// `api` must point to the live table of a loaded plugin.
+pub(crate) unsafe fn executable_get_compiled_memory_stats(
+    api: *const PJRT_Api,
+) -> Option<PjrtExecutableGetCompiledMemoryStats> {
+    let entry = std::mem::size_of::<*const c_void>();
+    let offset = std::mem::size_of::<PJRT_Api>() + ENTRIES_BEFORE_COMPILED_MEMORY_STATS * entry;
+    // SAFETY: `struct_size` is the first field of every PJRT table.
+    let size = unsafe { std::ptr::addr_of!((*api).struct_size).read() };
+    if size < offset + entry {
+        return None;
+    }
+    // SAFETY: the plugin's table holds `size` bytes, which cover the entry;
+    // a null entry reads as `None`.
+    unsafe {
+        api.cast::<u8>()
+            .add(offset)
+            .cast::<Option<PjrtExecutableGetCompiledMemoryStats>>()
+            .read()
+    }
+}
+
 /// Plugin entry point exported by OpenXLA PJRT plugins.
 #[allow(non_camel_case_types)]
 pub(crate) type GetPjrtApiFn = unsafe extern "C" fn() -> *const PJRT_Api;
@@ -550,6 +587,36 @@ pub(crate) struct PJRT_Device_MemoryStats_Args {
 pub(crate) type PjrtDeviceMemoryStats =
     unsafe extern "C" fn(*mut PJRT_Device_MemoryStats_Args) -> *mut PJRT_Error;
 
+/// `PJRT_Executable_GetCompiledMemoryStats_Args` of `pjrt_c_api.h`: the
+/// memory a compiled executable needs (mirrors `xla::CompiledMemoryStats`).
+/// Fields after `host_temp_size_in_bytes` are filled by newer plugins only;
+/// they stay zero otherwise.
+#[repr(C)]
+#[allow(non_camel_case_types)]
+pub(crate) struct PJRT_Executable_GetCompiledMemoryStats_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) executable: *mut PJRT_Executable,
+    pub(crate) generated_code_size_in_bytes: i64,
+    pub(crate) argument_size_in_bytes: i64,
+    pub(crate) output_size_in_bytes: i64,
+    pub(crate) alias_size_in_bytes: i64,
+    pub(crate) temp_size_in_bytes: i64,
+    pub(crate) host_generated_code_size_in_bytes: i64,
+    pub(crate) host_argument_size_in_bytes: i64,
+    pub(crate) host_output_size_in_bytes: i64,
+    pub(crate) host_alias_size_in_bytes: i64,
+    pub(crate) host_temp_size_in_bytes: i64,
+    pub(crate) peak_memory_in_bytes: i64,
+    pub(crate) total_size_in_bytes: i64,
+    pub(crate) total_allocation_bytes: i64,
+    pub(crate) indefinite_allocations: i64,
+    pub(crate) peak_unpadded_heap_bytes: i64,
+}
+
+pub(crate) type PjrtExecutableGetCompiledMemoryStats =
+    unsafe extern "C" fn(*mut PJRT_Executable_GetCompiledMemoryStats_Args) -> *mut PJRT_Error;
+
 /// `PJRT_NamedValue` of `pjrt_c_api.h`: one client create option.
 #[repr(C)]
 #[allow(non_camel_case_types)]
@@ -642,3 +709,20 @@ pub(crate) type PjrtDeviceGetDescription =
     unsafe extern "C" fn(*mut PJRT_Device_GetDescription_Args) -> *mut PJRT_Error;
 pub(crate) type PjrtDeviceDescriptionKind =
     unsafe extern "C" fn(*mut PJRT_DeviceDescription_Kind_Args) -> *mut PJRT_Error;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The declared table ends after `PJRT_Buffer_ToHostBuffer`, entry 71 of
+    /// `pjrt_c_api.h` after the version block; the offset of
+    /// `PJRT_Executable_GetCompiledMemoryStats` (entry 97) builds on that.
+    #[test]
+    fn declared_api_table_has_71_entries() {
+        let header = 2 * size_of::<usize>() + size_of::<PJRT_Api_Version>();
+        assert_eq!(
+            size_of::<PJRT_Api>(),
+            header + 71 * size_of::<*const c_void>()
+        );
+    }
+}

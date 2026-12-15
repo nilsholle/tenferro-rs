@@ -395,6 +395,30 @@ impl PjrtSession {
         u64::try_from(bytes).ok()
     }
 
+    /// Allocator statistics of the session's device, if the plugin reports
+    /// them: what is in use now, the peak since the client was created, and
+    /// the most the allocator may hold (the CUDA plugin reports the limit;
+    /// the CPU plugin reports nothing).
+    pub fn device_memory(&self) -> Option<DeviceMemory> {
+        let inner = &self.inner;
+        // SAFETY: an all-zero bit pattern is valid for this plain C struct.
+        let mut args: PJRT_Device_MemoryStats_Args = unsafe { std::mem::zeroed() };
+        args.struct_size = std::mem::size_of::<PJRT_Device_MemoryStats_Args>();
+        args.device = inner.devices[self.device];
+        // SAFETY: `args` is a correctly sized argument block and the device
+        // handle is owned by the live client.
+        let error = unsafe { (inner.api().pjrt_device_memory_stats)(&mut args) };
+        if inner.check("PJRT_Device_MemoryStats", error).is_err() {
+            return None;
+        }
+        let set = |value: i64, is_set: bool| is_set.then(|| u64::try_from(value).ok()).flatten();
+        Some(DeviceMemory {
+            bytes_in_use: u64::try_from(args.bytes_in_use).ok()?,
+            peak_bytes_in_use: set(args.peak_bytes_in_use, args.peak_bytes_in_use_is_set),
+            bytes_limit: set(args.bytes_limit, args.bytes_limit_is_set),
+        })
+    }
+
     /// Compile StableHLO MLIR text into a reusable program.
     ///
     /// # Errors
@@ -613,6 +637,48 @@ impl PjrtSession {
     }
 }
 
+/// Allocator statistics of one device ([`PjrtSession::device_memory`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceMemory {
+    /// bytes allocated now
+    pub bytes_in_use: u64,
+    /// most bytes allocated at once since the client was created
+    pub peak_bytes_in_use: Option<u64>,
+    /// the most the allocator may hold
+    pub bytes_limit: Option<u64>,
+}
+
+/// Device memory of one compiled program ([`PjrtProgram::compiled_memory`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompiledMemory {
+    /// the arguments
+    pub argument_bytes: u64,
+    /// the outputs
+    pub output_bytes: u64,
+    /// the part of the outputs that reuses argument buffers
+    pub alias_bytes: u64,
+    /// temporaries live during the run
+    pub temp_bytes: u64,
+    /// the generated code
+    pub generated_code_bytes: u64,
+    /// XLA's peak of the run, if the plugin reports it
+    pub peak_bytes: Option<u64>,
+}
+
+impl CompiledMemory {
+    /// Bytes the program occupies while it runs, arguments included:
+    /// XLA's peak if reported, else arguments, outputs not aliasing them,
+    /// temporaries and code.
+    pub fn total_bytes(&self) -> u64 {
+        self.peak_bytes.unwrap_or(
+            self.argument_bytes
+                + self.output_bytes.saturating_sub(self.alias_bytes)
+                + self.temp_bytes
+                + self.generated_code_bytes,
+        )
+    }
+}
+
 /// A compiled, loaded executable.
 pub struct PjrtProgram {
     inner: Arc<Inner>,
@@ -630,6 +696,55 @@ impl PjrtProgram {
     /// Number of results `execute` returns.
     pub fn num_outputs(&self) -> usize {
         self.num_outputs
+    }
+
+    /// Device memory the compiled program needs, as XLA's buffer assignment
+    /// computed it: arguments, outputs, the part of the outputs aliasing
+    /// arguments, temporaries and the generated code. `None` when the plugin
+    /// does not offer `PJRT_Executable_GetCompiledMemoryStats`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::PjrtCall` when the plugin fails to report them.
+    pub fn compiled_memory(&self) -> Result<Option<CompiledMemory>> {
+        let inner = &self.inner;
+        // SAFETY: the table belongs to the plugin `inner` keeps loaded.
+        let Some(stats) = (unsafe { executable_get_compiled_memory_stats(inner.plugin.api()) })
+        else {
+            return Ok(None);
+        };
+        let mut get = PJRT_LoadedExecutable_GetExecutable_Args {
+            struct_size: mem::size_of::<PJRT_LoadedExecutable_GetExecutable_Args>(),
+            extension_start: ptr::null_mut(),
+            loaded_executable: self.ptr,
+            executable: ptr::null_mut(),
+        };
+        // SAFETY: correctly sized argument block, live loaded executable.
+        let error = unsafe { (inner.api().pjrt_loaded_executable_get_executable)(&mut get) };
+        inner.check("PJRT_LoadedExecutable_GetExecutable", error)?;
+        // SAFETY: an all-zero bit pattern is valid for this plain C struct.
+        let mut args: PJRT_Executable_GetCompiledMemoryStats_Args = unsafe { mem::zeroed() };
+        args.struct_size = mem::size_of::<PJRT_Executable_GetCompiledMemoryStats_Args>();
+        args.executable = get.executable;
+        // SAFETY: as above; the executable handle is live until destroyed below.
+        let error = unsafe { stats(&mut args) };
+        let mut destroy = PJRT_Executable_Destroy_Args {
+            struct_size: mem::size_of::<PJRT_Executable_Destroy_Args>(),
+            extension_start: ptr::null_mut(),
+            executable: get.executable,
+        };
+        // SAFETY: the executable from GetExecutable is owned by the caller.
+        let _ = unsafe { (inner.api().pjrt_executable_destroy)(&mut destroy) };
+        inner.check("PJRT_Executable_GetCompiledMemoryStats", error)?;
+        let bytes = |v: i64| u64::try_from(v).unwrap_or(0);
+        Ok(Some(CompiledMemory {
+            argument_bytes: bytes(args.argument_size_in_bytes),
+            output_bytes: bytes(args.output_size_in_bytes),
+            alias_bytes: bytes(args.alias_size_in_bytes),
+            temp_bytes: bytes(args.temp_size_in_bytes),
+            generated_code_bytes: bytes(args.generated_code_size_in_bytes),
+            peak_bytes: (args.peak_memory_in_bytes > 0).then(|| bytes(args.peak_memory_in_bytes)),
+        }))
     }
 
     /// The compiled executable as bytes for [`PjrtSession::deserialize`],
